@@ -480,7 +480,9 @@ endfunction()
 #     TARGETS <target>...        # executables / shared libs to analyse
 #     [TEST_COMMAND <cmd>...]    # default: ctest -C Coverage --output-on-failure
 #     [GCOVR_CONFIG <file.in>]   # GCC: template of a gcovr config file
-#     [MSVC_CONFIG <file.in>]    # MSVC: template of a settings XML file
+#     [MSVC_CONFIG <file.in>]    # MSVC: template of a settings XML file,
+#                                #   default: CoverageMsvc.config.in from
+#                                #   this module's directory
 #     [EXCLUDE <regex>...]       # files to leave out of the report
 #     [GENHTML]                  # also render coverage.lcov with genhtml
 #     [OUTPUT_DIRECTORY <dir>])  # default: <build>/coverage
@@ -495,10 +497,12 @@ endfunction()
 # the compiler adds for exception handling don't count.
 #
 # EXCLUDE: gcovr matches a relative regex against the path relative to the
-# build directory, llvm-cov searches the absolute path; a pattern like
-# "(^|.*/)tests/" works for both. Both also exclude _deps/ (FetchContent
-# sources). With GCOVR_CONFIG, these are added to the file's own excludes.
-# On MSVC, EXCLUDE is ignored (with a warning): use MSVC_CONFIG.
+# build directory, llvm-cov and MSVC search the absolute path (MSVC:
+# ECMAScript syntax, case-insensitive). Windows paths have backslashes, so a
+# pattern like "(^|.*[/\\\\])tests[/\\\\]" works for all three. _deps/
+# (FetchContent sources) is always excluded. With GCOVR_CONFIG, these are
+# added to the file's own excludes; an MSVC_CONFIG template places them with
+# @COVERAGE_SOURCE_EXCLUDES@ (a warning says when it doesn't).
 #
 # GCOVR_CONFIG: a gcovr config file template (gcovr's own format, e.g.
 # `cobertura = @COVERAGE_OUTPUT_DIR@/cobertura.xml`). It replaces the
@@ -511,6 +515,7 @@ endfunction()
 #   @COVERAGE_GCOV_EXECUTABLE@     (gcov only: the gcov matching the compiler,
 #                                  `llvm-cov-<N> gcov` with CLANG_GCOV)
 #   @COVERAGE_MODULE_DIRECTORIES@  (MSVC only: <Directory> elements for TARGETS)
+#   @COVERAGE_SOURCE_EXCLUDES@     (MSVC only: <Source> elements for EXCLUDE)
 # Generator expressions in an MSVC template are evaluated.
 #
 # The target always exists. When it can't produce a report (a tool is
@@ -535,19 +540,14 @@ function(mz_add_coverage_report_target name)
     if(NOT ARG_TEST_COMMAND)
         set(ARG_TEST_COMMAND "${CMAKE_CTEST_COMMAND}" -C Coverage --output-on-failure)
     endif()
-    if(COVERAGE_BACKEND STREQUAL "msvc")
-        if(ARG_EXCLUDE)
-            message(WARNING "mz_add_coverage_report_target(${name}): EXCLUDE is not supported "
-                            "by the MSVC backend - put the excludes in MSVC_CONFIG")
-        endif()
-        if(ARG_GENHTML)
-            message(WARNING "mz_add_coverage_report_target(${name}): GENHTML is not supported "
-                            "by the MSVC backend (it writes Cobertura only) - ignored")
-            set(ARG_GENHTML OFF)
-        endif()
+    if(COVERAGE_BACKEND STREQUAL "msvc" AND ARG_GENHTML)
+        message(WARNING "mz_add_coverage_report_target(${name}): GENHTML is not supported "
+                        "by the MSVC backend (it writes Cobertura only) - ignored")
+        set(ARG_GENHTML OFF)
     endif()
-    # Matches both relative (gcovr) and absolute (llvm-cov) paths
-    list(APPEND ARG_EXCLUDE "(^|.*/)_deps/")
+    set(user_excludes "${ARG_EXCLUDE}")
+    # Matches relative (gcovr) and absolute (llvm-cov, MSVC) paths, either separator
+    list(APPEND ARG_EXCLUDE "(^|.*[/\\\\])_deps[/\\\\]")
 
     set(out "${ARG_OUTPUT_DIRECTORY}")
     set(COVERAGE_SOURCE_DIR "${CMAKE_SOURCE_DIR}")
@@ -796,15 +796,29 @@ execute_process(COMMAND "${COV}" export ${objects} ${common} -format=lcov
         set(COVERAGE_MODULE_DIRECTORIES "")
         foreach(t IN LISTS ARG_TARGETS)
             string(APPEND COVERAGE_MODULE_DIRECTORIES
-                "    <Directory>$<TARGET_FILE_DIR:${t}></Directory>\n")
+                "        <Directory>$<TARGET_FILE_DIR:${t}></Directory>\n")
         endforeach()
 
-        if(ARG_MSVC_CONFIG)
-            configure_file("${ARG_MSVC_CONFIG}" "${out}/coverage.config.in" @ONLY)
-        else()
-            file(WRITE "${out}/coverage.config.in"
-                "<ModulePaths>\n  <IncludeDirectories>\n${COVERAGE_MODULE_DIRECTORIES}  </IncludeDirectories>\n</ModulePaths>\n")
+        # .*(?:rx).* searches the path whether the tool matches the whole
+        # path or a part of it; escaping < also keeps $< from being a genex
+        set(COVERAGE_SOURCE_EXCLUDES "")
+        foreach(rx IN LISTS ARG_EXCLUDE)
+            string(REPLACE "&" "&amp;" rx "${rx}")
+            string(REPLACE "<" "&lt;" rx "${rx}")
+            string(REPLACE ">" "&gt;" rx "${rx}")
+            string(APPEND COVERAGE_SOURCE_EXCLUDES "        <Source>.*(?:${rx}).*</Source>\n")
+        endforeach()
+
+        if(NOT ARG_MSVC_CONFIG)
+            set(ARG_MSVC_CONFIG "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CoverageMsvc.config.in")
         endif()
+        file(READ "${ARG_MSVC_CONFIG}" template)
+        string(FIND "${template}" "@COVERAGE_SOURCE_EXCLUDES@" excludes_used)
+        if(user_excludes AND excludes_used EQUAL -1)
+            message(WARNING "mz_add_coverage_report_target(${name}): EXCLUDE is ignored - "
+                            "MSVC_CONFIG doesn't use @COVERAGE_SOURCE_EXCLUDES@")
+        endif()
+        configure_file("${ARG_MSVC_CONFIG}" "${out}/coverage.config.in" @ONLY)
         file(GENERATE OUTPUT "${out}/coverage.config"
              INPUT "${out}/coverage.config.in" CONDITION $<CONFIG:Coverage>)
 

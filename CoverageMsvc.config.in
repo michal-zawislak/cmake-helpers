@@ -1,0 +1,12 @@
+<Configuration>
+  <CodeCoverage>
+    <ModulePaths>
+      <IncludeDirectories>
+@COVERAGE_MODULE_DIRECTORIES@      </IncludeDirectories>
+    </ModulePaths>
+    <Sources>
+      <Exclude>
+@COVERAGE_SOURCE_EXCLUDES@      </Exclude>
+    </Sources>
+  </CodeCoverage>
+</Configuration>
