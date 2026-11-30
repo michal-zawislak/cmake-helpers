@@ -2,7 +2,9 @@
 Coverage
 --------
 
-Adds a ``Coverage`` build configuration that is "Debug + instrumentation":
+Adds a ``Coverage`` build configuration: Debug's compile flags plus
+instrumentation, linking the imported packages and (with MSVC) the runtime
+library that ``CMAKE_MAP_IMPORTED_CONFIG_COVERAGE`` selects:
 
   GCC                 -> gcov  (--coverage)      report: gcovr
   Clang               -> LLVM  (source-based)    report: llvm-cov
@@ -164,6 +166,15 @@ endfunction()
 #             Clang too. Source-based coverage is more precise (regions in a
 #             line, MC/DC). Not available with clang-cl.
 #
+# Imported packages: Coverage links the builds that
+# CMAKE_MAP_IMPORTED_CONFIG_COVERAGE names. If it is unset, the module sets
+# it: Release builds first with MSVC, Debug builds first elsewhere. Its first
+# entry decides whether Coverage counts as a debug configuration, both for the
+# MSVC runtime library (/MDd or /MD) and for the debug/optimized keywords of
+# target_link_libraries(), so the runtime always matches the libraries. MSVC
+# defaults to Release because CMake's runtime default and vcpkg's applocal DLL
+# copying treat every configuration except Debug as a release one.
+#
 # Sets in the caller's scope: COVERAGE_BACKEND (gcov | llvm | msvc) and
 # COVERAGE_MCDC.
 # --------------------------------------------------------------------------
@@ -187,14 +198,39 @@ function(mz_add_coverage_configuration)
     elseif(DEFINED CACHE{CMAKE_BUILD_TYPE})
         set_property(CACHE CMAKE_BUILD_TYPE APPEND PROPERTY STRINGS Coverage)
     endif()
-    # Treat Coverage like Debug for the legacy debug/optimized keywords.
-    # Unset means "Debug only", so keep Debug when adding Coverage.
-    get_property(debug_configs GLOBAL PROPERTY DEBUG_CONFIGURATIONS)
-    if(NOT debug_configs)
-        set(debug_configs Debug)
+    # --- Flavour: Debug or Release builds of imported packages -------------
+    if(DEFINED CMAKE_MAP_IMPORTED_CONFIG_COVERAGE)
+        set(imported_configs "${CMAKE_MAP_IMPORTED_CONFIG_COVERAGE}")
+    else()
+        # Without a match an imported target counts as not found, so also
+        # accept the other standard configs, the None/NoConfig configs of
+        # distro packages and (trailing empty element) the config-less
+        # IMPORTED_LOCATION.
+        if(MSVC)
+            set(imported_configs "Release;RelWithDebInfo;MinSizeRel;None;NoConfig;")
+        else()
+            set(imported_configs "Debug;RelWithDebInfo;Release;MinSizeRel;None;NoConfig;")
+        endif()
+        set(CMAKE_MAP_IMPORTED_CONFIG_COVERAGE "${imported_configs}" PARENT_SCOPE)
     endif()
-    if(NOT "Coverage" IN_LIST debug_configs)
-        set_property(GLOBAL PROPERTY DEBUG_CONFIGURATIONS ${debug_configs} Coverage)
+    string(REGEX MATCH "^[^;]*" flavour "${imported_configs}")
+    string(TOUPPER "${flavour}" flavour)
+    if(flavour STREQUAL "DEBUG")
+        set(flavour Debug)
+    else()
+        set(flavour Release)
+    endif()
+
+    # Debug flavour: treat Coverage like Debug for the legacy debug/optimized
+    # keywords. Unset means "Debug only", so keep Debug when adding Coverage.
+    if(flavour STREQUAL "Debug")
+        get_property(debug_configs GLOBAL PROPERTY DEBUG_CONFIGURATIONS)
+        if(NOT debug_configs)
+            set(debug_configs Debug)
+        endif()
+        if(NOT "Coverage" IN_LIST debug_configs)
+            set_property(GLOBAL PROPERTY DEBUG_CONFIGURATIONS ${debug_configs} Coverage)
+        endif()
     endif()
 
     # --- Toolchain detection ----------------------------------------------
@@ -327,11 +363,21 @@ function(mz_add_coverage_configuration)
         set(CMAKE_${kind}_LINKER_FLAGS_COVERAGE "${link_string}" PARENT_SCOPE)
     endforeach()
 
-    # --- Debug-like CRT / debug info on MSVC ------------------------------
-    if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
-        # Same as CMake's default, with Coverage treated like Debug
-        set(CMAKE_MSVC_RUNTIME_LIBRARY
-            "MultiThreaded$<$<CONFIG:Debug,Coverage>:Debug>DLL" PARENT_SCOPE)
+    # --- CRT / debug info on MSVC -----------------------------------------
+    # Release flavour: CMake's default runtime already gives Coverage /MD.
+    if(MSVC AND flavour STREQUAL "Debug")
+        if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+            # Same as CMake's default, with Coverage treated like Debug
+            set(CMAKE_MSVC_RUNTIME_LIBRARY
+                "MultiThreaded$<$<CONFIG:Debug,Coverage>:Debug>DLL" PARENT_SCOPE)
+        endif()
+        if(VCPKG_TOOLCHAIN AND VCPKG_APPLOCAL_DEPS)
+            message(WARNING "Coverage: imported packages are mapped to their Debug builds, but "
+                "vcpkg copies DLLs from its release bin/ for every configuration except Debug, "
+                "so Coverage binaries would load release DLLs and crash. Map Coverage to Release "
+                "(CMAKE_MAP_IMPORTED_CONFIG_COVERAGE), or set VCPKG_APPLOCAL_DEPS=OFF and copy "
+                "$<TARGET_RUNTIME_DLLS> yourself.")
+        endif()
     endif()
     if(MSVC AND POLICY CMP0141)
         cmake_policy(GET CMP0141 policy_cmp0141)
@@ -343,15 +389,6 @@ function(mz_add_coverage_configuration)
                 "$<$<CONFIG:Debug,RelWithDebInfo,Coverage>:ProgramDatabase>" PARENT_SCOPE)
         endif()
     endif()
-    if(NOT DEFINED CMAKE_MAP_IMPORTED_CONFIG_COVERAGE)
-        # Prefer Debug builds of imported packages. Without a match the target
-        # counts as not found, so also accept the other standard configs, the
-        # None/NoConfig configs of distro packages and (trailing empty element)
-        # the config-less IMPORTED_LOCATION.
-        set(CMAKE_MAP_IMPORTED_CONFIG_COVERAGE
-            "Debug;RelWithDebInfo;Release;MinSizeRel;None;NoConfig;" PARENT_SCOPE)
-    endif()
-
     # --- coverage::options -------------------------------------------------
     if(NOT TARGET coverage_options)
         add_library(coverage_options INTERFACE)
@@ -368,7 +405,8 @@ function(mz_add_coverage_configuration)
     set(COVERAGE_BACKEND ${backend} PARENT_SCOPE)
     set(COVERAGE_MCDC ${ARG_MCDC} PARENT_SCOPE)
     list(JOIN compile_options " " shown_options)
-    message(STATUS "Coverage configuration enabled (backend: ${backend}, flags: ${shown_options})")
+    message(STATUS "Coverage configuration enabled (backend: ${backend}, "
+                   "imported packages: ${flavour}, flags: ${shown_options})")
 endfunction()
 
 # --------------------------------------------------------------------------
@@ -382,6 +420,12 @@ endfunction()
 # For an INTERFACE (header-only) library the default is INTERFACE: the code
 # is compiled in its consumers (e.g. the test sources), so those get
 # instrumented too; filter the report with EXCLUDE or a config template.
+#
+# For a library with C++ modules (a CXX_MODULES file set) the default is
+# PUBLIC: templates and constexpr/inline functions of its module interfaces
+# are compiled in the importers, like header code. Without instrumenting the
+# importers, that code shows up as 0% even when tests run it. As with
+# header-only libraries, filter the importers (tests) out with EXCLUDE.
 #
 # An explicit scope keyword applies to every target in the call.
 #
@@ -411,15 +455,23 @@ function(mz_target_enable_coverage)
             message(FATAL_ERROR "mz_target_enable_coverage: '${target}' is not a target")
         endif()
         set(target_scope "${scope}")
+        set(instrument_importers OFF)
         if(NOT target_scope)
             get_target_property(type ${target} TYPE)
             if(type STREQUAL "INTERFACE_LIBRARY")
                 set(target_scope INTERFACE)
             else()
                 set(target_scope PRIVATE)
+                set(instrument_importers ON)
             endif()
         endif()
         target_link_libraries(${target} ${target_scope} $<BUILD_INTERFACE:coverage::options>)
+        if(instrument_importers)
+            # Checked at generate time, so the module sources may be added
+            # after this call
+            target_link_libraries(${target} INTERFACE
+                "$<BUILD_INTERFACE:$<$<BOOL:$<TARGET_PROPERTY:${target},CXX_MODULE_SETS>>:coverage::options>>")
+        endif()
     endforeach()
 endfunction()
 
@@ -435,7 +487,8 @@ endfunction()
 #
 # Outputs in <dir>:
 #   gcov (gcovr)  coverage.xml (Cobertura), coverage.lcov, index.html
-#   llvm          coverage.lcov, html/index.html
+#   llvm          coverage.lcov, html/index.html (styled with CoverageTheme.css
+#                 from this module's directory, if present)
 #   msvc          coverage.xml (Cobertura)
 #   GENHTML       genhtml/index.html (gcov and llvm; needs lcov's genhtml)
 # Without GCOVR_CONFIG, gcovr also gets --exclude-throw-branches: branches
@@ -652,6 +705,14 @@ endif()
             return()
         endif()
 
+        # %m: one profile per binary, which the profile runtime merges in
+        # place across all test processes (%p would write one per process)
+        set(run_tests
+            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${out}/raw"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${out}/raw"
+            COMMAND "${CMAKE_COMMAND}" -E env "LLVM_PROFILE_FILE=${out}/raw/%m.profraw"
+                    ${ARG_TEST_COMMAND})
+
         # Helper script (a custom command can't glob *.profraw portably)
         file(WRITE "${out}/llvm-report.cmake" [==[
 string(REPLACE "@@" ";" BINARIES "${BINARIES}")
@@ -660,7 +721,11 @@ file(GLOB_RECURSE raw "${RAW_DIR}/*.profraw")
 if(NOT raw)
     message(FATAL_ERROR "No .profraw files found in ${RAW_DIR}")
 endif()
-execute_process(COMMAND "${PROFDATA}" merge -sparse ${raw} -o "${OUT_DIR}/merged.profdata"
+# A list file, as many profiles exceed Windows' command line limit
+list(JOIN raw "\n" raw_lines)
+file(WRITE "${OUT_DIR}/profraw-files.txt" "${raw_lines}\n")
+execute_process(COMMAND "${PROFDATA}" merge -sparse "--input-files=${OUT_DIR}/profraw-files.txt"
+                        -o "${OUT_DIR}/merged.profdata"
                 COMMAND_ERROR_IS_FATAL ANY)
 list(POP_FRONT BINARIES first)
 set(objects "${first}")
@@ -680,7 +745,13 @@ endif()
 execute_process(COMMAND "${COV}" report ${objects} ${common} ${report_mcdc}
                 COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND "${COV}" show ${objects} ${common} ${show_mcdc} -format=html
-                        "-output-dir=${OUT_DIR}/html" COMMAND_ERROR_IS_FATAL ANY)
+                        "-output-dir=${OUT_DIR}/html" "-project-title=${TITLE}"
+                        -show-branches=count -show-directory-coverage
+                COMMAND_ERROR_IS_FATAL ANY)
+if(EXISTS "${THEME}")
+    file(READ "${THEME}" theme)
+    file(APPEND "${OUT_DIR}/html/style.css" "\n${theme}")
+endif()
 execute_process(COMMAND "${COV}" export ${objects} ${common} -format=lcov
                 OUTPUT_FILE "${OUT_DIR}/coverage.lcov" COMMAND_ERROR_IS_FATAL ANY)
 ]==])
@@ -694,15 +765,13 @@ execute_process(COMMAND "${COV}" export ${objects} ${common} -format=lcov
 
         add_custom_target(${name}
             ${config_guard}
-            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${out}/raw"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${out}/raw"
-            COMMAND "${CMAKE_COMMAND}" -E env "LLVM_PROFILE_FILE=${out}/raw/%p-%m.profraw"
-                    ${ARG_TEST_COMMAND}
+            ${run_tests}
             COMMAND "${CMAKE_COMMAND}"
                     "-DPROFDATA=${COVERAGE_LLVM_PROFDATA}" "-DCOV=${COVERAGE_LLVM_COV}"
                     "-DRAW_DIR=${out}/raw" "-DOUT_DIR=${out}"
                     "-DBINARIES=${binaries_joined}" "-DEXCLUDE=${excludes_joined}"
                     "-DMCDC=${COVERAGE_MCDC}"
+                    "-DTITLE=${CMAKE_PROJECT_NAME}" "-DTHEME=${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CoverageTheme.css"
                     -P "${out}/llvm-report.cmake"
             ${genhtml_command}
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
