@@ -8,18 +8,22 @@ include("${CMAKE_CURRENT_LIST_DIR}/CompilerOptions.cmake")
 # Creates the layer library `<prefix>_<layer>` (alias `<prefix>::<layer>`) and
 # applies the policy shared by all layers:
 #
-#   * C++23 and `import std;`;
 #   * mz::compile_options, linked PUBLIC: the layer is built with the project
 #     warnings, and importers compile with the same flags, so they reuse the
 #     layer's BMIs instead of CMake synthesizing a copy per consumer;
 #   * hidden symbol visibility: only declarations marked <PREFIX>_<LAYER>_EXPORT
 #     leave a shared library. The module keyword `export` controls *name*
 #     visibility for importers; it does not export *symbols* from a DSO/DLL;
-#   * a generated <prefix/<layer>/export.hpp> defining that macro. Module units
-#     include it in their global module fragment;
-#   * shared library versioning;
-#   * install rules for the binaries, the module interface sources and the
-#     export header.
+#   * a generated <prefix>/<layer>/export.hpp defining that macro, on the
+#     layer's PUBLIC include path. Module units include it in their global
+#     module fragment. Static builds define <PREFIX>_<LAYER>_STATIC_DEFINE so
+#     the macro expands to nothing;
+#   * shared library versioning (VERSION/SOVERSION from PROJECT_VERSION);
+#   * on Linux shared builds: --no-undefined and --exclude-libs,ALL.
+#
+# The library type follows BUILD_SHARED_LIBS. The caller is responsible for the
+# C++ standard and `import std` (CMAKE_CXX_STANDARD, CMAKE_CXX_MODULE_STD), for
+# adding sources (e.g. a CXX_MODULES file set) and for install/export rules.
 #
 function(mz_add_layer)
     cmake_parse_arguments(PARSE_ARGV 0 ARG "" "PREFIX;LAYER" "")
